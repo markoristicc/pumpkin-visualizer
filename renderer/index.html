@@ -168,83 +168,143 @@ async function monitor() {
 }
 document.getElementById('dev').addEventListener('change', monitor);
 
-/* ---- Beat analyzer: runs on the AUDIO thread, so it sees every sample (no gaps between screen frames) ----
-   • 10 ms frames: energy of the low end (2× low-pass @150 Hz) and of the full signal
-   • kick onsets: rise in low-end amplitude vs. an adaptive threshold (same rules as before, now gap-free)
-   • tempo: autocorrelation of the last 6 s of onset strength, every 0.5 s, 65–190 BPM            */
+/* ---- Beat analyzer (audio thread) ----
+   10 ms RMS frames from separate stereo filter states. Kick scoring uses body, sub and
+   attack bands. Tempo autocorrelates the continuous kick score plus broadband flux. */
 const WORKLET_SRC = `
-function lowpass(fc, fs) {              // RBJ biquad low-pass, Q = 0.707
+function biquad(fc, fs, highpass = false) {
   const w = 2 * Math.PI * fc / fs, c = Math.cos(w), al = Math.sin(w) / (2 * 0.7071), a0 = 1 + al;
-  return { b0: (1 - c) / 2 / a0, b1: (1 - c) / a0, b2: (1 - c) / 2 / a0, a1: -2 * c / a0, a2: (1 - al) / a0, z1: 0, z2: 0 };
+  const b0 = (1 + (highpass ? c : -c)) / 2 / a0;
+  return { b0, b1: (highpass ? -2 : 2) * b0, b2: b0, a1: -2 * c / a0, a2: (1 - al) / a0, z1: 0, z2: 0 };
 }
 function run(f, x) { const y = f.b0 * x + f.z1; f.z1 = f.b1 * x - f.a1 * y + f.z2; f.z2 = f.b2 * x - f.a2 * y; return y; }
+function channelFilters(fc) {
+  return {
+    sub: biquad(40, sampleRate),
+    bodyLow1: biquad(Math.min(40, fc * 0.5), sampleRate, true),
+    bodyLow2: biquad(Math.min(40, fc * 0.5), sampleRate, true),
+    bodyHigh1: biquad(fc, sampleRate), bodyHigh2: biquad(fc, sampleRate),
+    attackLow: biquad(1200, sampleRate, true), attackHigh: biquad(5000, sampleRate)
+  };
+}
+function fluxState() { return { older: 0, last: 0 }; }
+function flux(state, rms, gain, floor = 0) {
+  const baseline = Math.max(floor, Math.min(state.last, state.older));
+  const rise = Math.max(0, rms - baseline);
+  state.older = state.last; state.last = rms;
+  return Math.log1p(gain * rise / (1 + gain * baseline));
+}
+function median(sorted) {
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+}
 
 class BeatAnalyzer extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.hop = Math.round(sampleRate / 100); this.fps = sampleRate / this.hop;   // 10 ms frames
-    this.f1 = lowpass(150, sampleRate); this.f2 = lowpass(150, sampleRate);
-    this.eLo = 0; this.eAll = 0; this.n = 0; this.pLo = [0, 0]; this.pAll = [0, 0];
-    this.hist = new Float32Array(Math.round(1.5 * this.fps)); this.hi = 0;     // 1.5 s of low-end flux
-    this.pkEnv = 1e-6; this.longPeak = 1e-6; this.lastOnset = -1; this.sens = 1;
+    this.hop = Math.round(sampleRate / 100); this.fps = sampleRate / this.hop;
+    this.p = { fc: 150, K: 1.5, peakFrac: 0.45, longFrac: 0.25, gateDb: -55, gap: 0.2, bpmMin: 65, bpmMax: 190 };
+    this.filters = [channelFilters(this.p.fc), channelFilters(this.p.fc)];
+    this.energy = { sub: 0, body: 0, attack: 0, full: 0 };
+    this.subLevel = 0; this.bodyLevel = 0; this.body = fluxState(); this.attack = fluxState(); this.full = fluxState();
+    this.n = 0; this.samples = 0;
+    this.hist = new Float32Array(Math.round(1.5 * this.fps)); this.hi = 0;
+    this.sorted = new Float32Array(this.hist.length);
+    this.center = 0; this.spread = 0; this.untilStats = 0;
+    this.pkEnv = 1e-6; this.longPeak = 1e-6; this.lastOnset = -Infinity; this.sens = 1;
+    this.previousScore = 0; this.candidate = null;
+    this.subDecay = Math.exp(-1 / (0.06 * this.fps));
+    this.bodyDecay = Math.exp(-1 / (0.15 * this.fps));
+    this.fastDecay = Math.exp(-1 / (0.45 * this.fps));
+    this.slowDecay = Math.exp(-1 / (10 * this.fps));
+    this.tempoDecay = Math.exp(-1 / (8 * this.fps));
     this.odfLen = Math.round(6 * this.fps); this.odf = new Float32Array(this.odfLen); this.oi = 0; this.filled = 0;
     this.nLo = 1e-6; this.nAll = 1e-6; this.sinceTempo = 0; this.batch = [];
-    // adjustable from the control board
-    this.p = { fc: 150, K: 1.5, peakFrac: 0.45, longFrac: 0.25, gateDb: -55, gap: 0.2, bpmMin: 65, bpmMax: 190 };
     this.port.onmessage = e => {
       if (e.data.sens) this.sens = e.data.sens;
       if (e.data.params) {
         const fc = this.p.fc; Object.assign(this.p, e.data.params);
-        if (this.p.fc !== fc) { this.f1 = lowpass(this.p.fc, sampleRate); this.f2 = lowpass(this.p.fc, sampleRate); }
+        if (this.p.fc !== fc) {
+          this.filters = [channelFilters(this.p.fc), channelFilters(this.p.fc)];
+          this.candidate = null;
+        }
       }
     };
+  }
+  accumulate(f, x) {
+    const sub = run(f.sub, x);
+    const bodyLow = run(f.bodyLow2, run(f.bodyLow1, x));
+    const body = run(f.bodyHigh2, run(f.bodyHigh1, bodyLow));
+    const attack = run(f.attackHigh, run(f.attackLow, x));
+    this.energy.sub += sub * sub;
+    this.energy.body += body * body;
+    this.energy.attack += attack * attack;
+    this.energy.full += x * x;
+    this.samples++;
   }
   process(inputs) {
     const inp = inputs[0];
     if (inp && inp.length) {
-      const L = inp[0], R = inp[1] || inp[0];
+      const L = inp[0], R = inp[1];
       for (let i = 0; i < L.length; i++) {
-        const x = 0.5 * (L[i] + R[i]), y = run(this.f2, run(this.f1, x));
-        this.eLo += y * y; this.eAll += x * x;
+        this.accumulate(this.filters[0], L[i]);
+        if (R) this.accumulate(this.filters[1], R[i]);
         if (++this.n >= this.hop) this.frame(currentTime + i / sampleRate);
       }
     }
     return true;
   }
   frame(t) {
-    const aLo = Math.sqrt(this.eLo / this.hop), aAll = Math.sqrt(this.eAll / this.hop);
-    this.eLo = this.eAll = 0; this.n = 0;
-    // Log-compressed amplitude flux so kicks still pop over sustained sub-basslines
-    const lLo = Math.log1p(40 * aLo), lAll = Math.log1p(25 * aAll);
-    const fLo = Math.max(0, lLo - Math.min(this.pLo[0], this.pLo[1]));     // attack can straddle 2 frames
-    const fAll = Math.max(0, lAll - Math.min(this.pAll[0], this.pAll[1]));
-    this.pLo = [this.pLo[1], lLo]; this.pAll = [this.pAll[1], lAll];
+    const e = this.energy;
+    const aSub = Math.sqrt(e.sub / this.samples), aBody = Math.sqrt(e.body / this.samples);
+    const aAttack = Math.sqrt(e.attack / this.samples), aAll = Math.sqrt(e.full / this.samples);
+    e.sub = e.body = e.attack = e.full = 0; this.n = this.samples = 0;
+    this.subLevel = Math.max(aSub, this.subLevel * this.subDecay);
+    // A held body envelope suppresses small RMS oscillations from sustained notes.
+    const bodyFloor = Math.min(1.12 * this.bodyLevel, 1.25 * Math.min(this.body.last, this.body.older));
+    const fBody = flux(this.body, aBody, 40, bodyFloor);
+    this.bodyLevel = Math.max(aBody, this.bodyLevel * this.bodyDecay);
+    const fAttack = flux(this.attack, aAttack, 40);
+    const fAll = flux(this.full, aAll, 25);
+    // Suppress rises concentrated in the sub band. A coincident snap can boost a body rise by up to 25%.
+    const bodyShare = aBody / (this.subLevel + 1e-6);
+    const bodyWeight = Math.max(0, Math.min(1, (bodyShare - 0.35) / 0.35));
+    const score = fBody * bodyWeight * (1 + 0.25 * fAttack / (fBody + fAttack + 1e-6));
 
-    // --- kick onset: decaying peak + adaptive mean+K·std so a single drop impact doesn't blind subsequent kicks ---
-    this.hist[this.hi] = fLo; this.hi = (this.hi + 1) % this.hist.length;
-    let m = 0; for (const v of this.hist) m += v; m /= this.hist.length;
-    let sd = 0; for (const v of this.hist) sd += (v - m) * (v - m); sd = Math.sqrt(sd / this.hist.length);
-    this.pkEnv = Math.max(fLo, this.pkEnv * Math.exp(-1 / (1.6 * this.fps)), 1e-6);
-    const peak = this.pkEnv;
-    this.longPeak = Math.max(peak, this.longPeak * Math.exp(-1 / (10 * this.fps)));
-    const s = this.sens, P = this.p;
-    const thr = Math.max(m + P.K / s * sd, P.peakFrac / s * peak, P.longFrac / s * this.longPeak);
-    let onset = 0;
-    if (fLo > thr && aLo > Math.pow(10, P.gateDb / 20) && t - this.lastOnset > P.gap) {
-      onset = 1; this.lastOnset = t;
-      // the rise is only confirmed ~1.5 frames after the kick starts; report the estimated start
-      this.port.postMessage({ type: 'onset', t: t - 1.5 / this.fps, str: Math.min(1, fLo / peak) });
+    // Median and scaled median absolute deviation resist isolated peaks. Reuse the scratch buffer.
+    if (this.untilStats-- <= 0) {
+      this.untilStats = 4;
+      this.sorted.set(this.hist); this.sorted.sort();
+      this.center = median(this.sorted);
+      for (let i = 0; i < this.hist.length; i++) this.sorted[i] = Math.abs(this.hist[i] - this.center);
+      this.sorted.sort(); this.spread = 1.4826 * median(this.sorted);
     }
+    this.hist[this.hi] = score; this.hi = (this.hi + 1) % this.hist.length;
+    const peak = this.pkEnv = Math.max(score, this.pkEnv * this.fastDecay, 1e-6);
+    this.longPeak = Math.max(peak, this.longPeak * this.slowDecay);
+    const P = this.p, s = this.sens;
+    const peakFloor = Math.max(P.peakFrac * peak, Math.min(P.longFrac * this.longPeak, 0.75 * peak));
+    const thr = Math.max(this.center + P.K / s * this.spread, peakFloor / s);
+    const previous = this.candidate;
+    // The sub filter responds more slowly. Check it again when confirming the local peak.
+    const onset = previous && previous.score >= score && previous.body > 0.4 * this.subLevel
+      && previous.t - this.lastOnset > P.gap;
+    if (onset) {
+      this.lastOnset = previous.t;
+      this.port.postMessage({ type: 'onset', t: Math.max(0, previous.t - 1.5 / this.fps), str: previous.str });
+    }
+    this.candidate = score > this.previousScore && score > thr && aBody > Math.pow(10, P.gateDb / 20)
+      ? { t, score, body: aBody, str: Math.min(1, score / peak) } : null;
+    this.previousScore = score;
 
-    // --- tempo: onset-strength envelope (kick + half broadband so hats/snares help), last 6 s ---
-    this.nLo = Math.max(fLo, this.nLo * Math.exp(-1 / (8 * this.fps)));
-    this.nAll = Math.max(fAll, this.nAll * Math.exp(-1 / (8 * this.fps)));
-    this.odf[this.oi] = fLo / this.nLo + 0.5 * fAll / this.nAll; this.oi = (this.oi + 1) % this.odfLen;
+    this.nLo = Math.max(score, this.nLo * this.tempoDecay, 1e-6);
+    this.nAll = Math.max(fAll, this.nAll * this.tempoDecay, 1e-6);
+    this.odf[this.oi] = score / this.nLo + 0.5 * fAll / this.nAll; this.oi = (this.oi + 1) % this.odfLen;
     if (this.filled < this.odfLen) this.filled++;
     if (++this.sinceTempo >= this.fps / 2 && this.filled >= 3 * this.fps) { this.sinceTempo = 0; this.tempo(t); }
 
-    this.batch.push(fLo / peak, thr / peak, onset, 20 * Math.log10(aLo + 1e-9));   // calibration graph
-    if (this.batch.length >= 8) { this.port.postMessage({ type: 'trace', d: this.batch }); this.batch = []; }   // every 20 ms → smooth graph
+    this.batch.push(score / peak, thr / peak, onset ? 1 : 0, 20 * Math.log10(aBody + 1e-9));   // calibration graph
+    if (this.batch.length >= 8) { this.port.postMessage({ type: 'trace', d: this.batch, rms: aAll }); this.batch = []; }   // every 20 ms → smooth graph
   }
   tempo(t) {
     const N = this.filled, L = this.odfLen, o = new Float32Array(N), st = (this.oi - N + L) % L;
@@ -403,6 +463,8 @@ async function startDemo(bpm = 128) {
 function stopAudio() {
   clearInterval(AUDIO.demoTimer); AUDIO.demoTimer = null;
   if (AUDIO.stream) AUDIO.stream.getTracks().forEach(t => t.stop());
+  if (AUDIO.beatNode) AUDIO.beatNode.port.onmessage = null;
+  AUDIO.beatNode = null;
   if (AUDIO.ctx) AUDIO.ctx.close();
   AUDIO.ctx = AUDIO.analyser = AUDIO.stream = AUDIO.deviceId = null; AUDIO.demoStart = null;
 }
@@ -413,17 +475,26 @@ function stopAudio() {
 const F = { bass: 0, mid: 0, high: 0, level: 0, beat: false, beatStr: 0, lastBeat: 0, sens: 1.0, beatCount: 0,
             phase: 0, period: 0.5, locked: false, synced: false };
 // trace for the calibration graph, filled by the audio-thread analyzer (100 entries/s)
-const BEAT = { GATE_DB: -55, trace: [], eDb: -120 };
+const BEAT = { trace: [], eDb: -120, rms: 0 };
 
 /* ---- Beat clock (main thread) ----
-   Holds tempo + phase. Kicks that land near a clock beat nudge the phase; off-beat kicks are ignored.
-   Tempo estimates within 3% fine-tune it; a *different* tempo must repeat for ~2 s (4 estimates) before
-   the clock switches — so a breakdown or a missing kick never resets the BPM. Half/double/triplet
-   readings of the same groove are ignored.                                                          */
-const CLK = { bpm: 0, T: 0, t0: 0, cand: 0, candN: 0, idx: null, lastSync: -1e9, strAvg: 0.6, conf: 0, pending: [], onsets: [] };
-const CLK_MIN_CONF = 1.5;
-function resetClock() { Object.assign(CLK, { bpm: 0, T: 0, t0: 0, cand: 0, candN: 0, idx: null, lastSync: -1e9, conf: 0, pending: [], onsets: [] }); }
-function setTempo(bpm) { CLK.bpm = bpm; CLK.T = 60 / bpm; }
+   Tempo changes preserve the current beat position. Nearby kicks pull phase;
+   a large correction after loss of sync requires a consistent sequence. */
+function clockState() {
+  return { bpm: 0, T: 0, t0: null, cand: 0, candN: 0, idx: null, lastSync: -Infinity,
+           strAvg: 0.6, conf: 0, pending: [], onsets: [], relock: null };
+}
+const CLK = clockState();
+function resetClock() { Object.assign(CLK, clockState()); BEAT.rms = 0; }
+function setTempo(bpm) {
+  const T = 60 / bpm;
+  if (CLK.t0 !== null) {
+    const now = AUDIO.ctx.currentTime;
+    const position = (now - CLK.t0) / CLK.T;
+    CLK.t0 = now - position * T;
+  }
+  CLK.bpm = bpm; CLK.T = T;
+}
 // Do the kicks heard in the last 4 s fit this tempo? true / false / null (not enough kicks to tell)
 function kicksFit(bpm) {
   const ts = CLK.onsets, gaps = [];
@@ -452,22 +523,37 @@ function clockOnset(t, str) {
   CLK.onsets.push(t); while (CLK.onsets.length && t - CLK.onsets[0] > 4) CLK.onsets.shift();
   CLK.strAvg += (str - CLK.strAvg) * 0.2;
   if (!CLK.T) return;
-  if (!CLK.t0) { CLK.t0 = t; CLK.lastSync = t; return; }
-  const k = Math.round((t - CLK.t0) / CLK.T), err = t - (CLK.t0 + k * CLK.T);
-  const synced = t - CLK.lastSync < 4 * CLK.T;
-  // (t0 is never re-based by whole beats, so the beat counter stays continuous)
-  if (Math.abs(err) < 0.22 * CLK.T) {                       // on the beat: pull the phase toward it
+  if (CLK.t0 === null) { CLK.t0 = t; CLK.lastSync = t; return; }
+  const T = CLK.T, k = Math.round((t - CLK.t0) / T), err = t - (CLK.t0 + k * T);
+  const synced = t - CLK.lastSync < 4 * T;
+  if (Math.abs(err) < 0.22 * T) {
     CLK.t0 += err * (synced ? BEATP.pull : Math.min(1, BEATP.pull * 2.3));
-    CLK.lastSync = t;
-  } else if (!synced) {                                     // lost sync for a while: re-anchor on this kick
-    CLK.t0 = t + Math.round((CLK.t0 - t) / CLK.T) * CLK.T;  //   (nearest equivalent anchor keeps the count)
-    CLK.lastSync = t;
+    CLK.lastSync = t; CLK.relock = null;
+  } else if (!synced) {
+    // Look for three off-grid kicks on a common alternative grid, allowing missed beats.
+    const candidate = CLK.relock;
+    const gap = candidate ? (t - candidate.last) / T : 0;
+    const offset = candidate ? (t - candidate.anchor) / T : 0;
+    const phaseError = offset - Math.round(offset);
+    if (!candidate || gap < 0.5 || gap > 3.1 || Math.abs(phaseError) > 0.09) {
+      CLK.relock = { anchor: t, last: t, count: 1 };
+    } else {
+      candidate.last = t;
+      candidate.count++;
+      candidate.anchor += phaseError * T / candidate.count;
+      if (candidate.count >= 3) {
+        CLK.t0 = candidate.anchor + Math.round((CLK.t0 - candidate.anchor) / T) * T;
+        CLK.lastSync = t; CLK.relock = null;
+      }
+    }
   }
 }
+
 function onAnalyzerMessage(m) {
   if (m.type === 'onset') clockOnset(m.t, m.str);
   else if (m.type === 'tempo') clockTempo(m.bpm, m.conf);
   else if (m.type === 'trace') {
+    BEAT.rms = m.rms;
     for (let i = 0; i < m.d.length; i += 4) { BEAT.trace.push([m.d[i], m.d[i + 1], m.d[i + 2] > 0, false]); BEAT.eDb = m.d[i + 3]; }
     if (BEAT.trace.length > 300) BEAT.trace.splice(0, BEAT.trace.length - 300);
   }
@@ -476,16 +562,17 @@ function onAnalyzerMessage(m) {
 // advance the clock to "now" (audio time) once per screen frame
 function tickClock(now) {
   const a = AUDIO.ctx.currentTime + BEATP.offset / 1000;
-  const present = F.level > 0.015;                          // no visual beats in silence (tempo is still kept)
-  if (CLK.T && CLK.t0) {
+  // Worklet RMS also covers stereo that cancels in the waveform analyser.
+  const present = Math.max(F.level, BEAT.rms * 3.5 * F.sens) > 0.015;
+  if (CLK.T && CLK.t0 !== null) {
     const pos = (a - CLK.t0) / CLK.T, idx = Math.floor(pos);
     F.phase = pos - idx; F.period = CLK.T; F.locked = true;
     F.synced = a - CLK.lastSync < 4 * CLK.T;
-    if (CLK.idx !== null && idx !== CLK.idx && present) {
+    if (CLK.idx !== null && idx > CLK.idx && present) {
       F.beat = true; F.beatCount++;
       F.beatStr = Math.min(1, CLK.strAvg * (F.synced ? 1 : 0.6));
     }
-    CLK.idx = idx;
+    CLK.idx = CLK.idx === null ? idx : Math.max(CLK.idx, idx);
     F.lastBeat = now - F.phase * CLK.T;                     // seconds-since-beat, in screen time
   } else {                                                  // no tempo yet: react to kicks directly
     F.locked = F.synced = false; F.period = 0.5;
@@ -649,11 +736,11 @@ function estimateBPM() { return CLK.bpm || null; }
 
 // ---- 1. Beat engine (audio-thread analyzer + beat clock) ----
 const BEATP_DEFS = [
-  ['fc',          'Kick low-pass cutoff (Hz)',              40, 400, 5, 150],
-  ['K',           'Threshold: × spread above average',      0.5, 4, 0.05, 1.5],
-  ['peakFrac',    'Threshold: % of strongest kick (3 s)',   0.1, 0.9, 0.01, 0.45],
-  ['longFrac',    'Threshold: % of strongest kick (~10 s)', 0, 0.6, 0.01, 0.25],
-  ['gateDb',      'Ignore low end quieter than (dB)',       -80, -25, 1, -55],
+  ['fc',          'Kick body upper cutoff (Hz)',              40, 400, 5, 150],
+  ['K',           'Threshold: × spread above median',      0.5, 4, 0.05, 1.5],
+  ['peakFrac',    'Threshold: recent peak fraction',   0.1, 0.9, 0.01, 0.45],
+  ['longFrac',    'Threshold: long peak fraction (capped)', 0, 0.6, 0.01, 0.25],
+  ['gateDb',      'Ignore kick body quieter than (dB)',       -80, -25, 1, -55],
   ['gap',         'Min time between kicks (s)',             0.08, 0.5, 0.01, 0.2],
   ['bpmMin',      'Tempo range: min BPM',                   50, 120, 1, 65],
   ['bpmMax',      'Tempo range: max BPM',                   120, 220, 1, 190],
@@ -1044,7 +1131,7 @@ function drawCalibration(dt, now) {
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.fillStyle = dim; ctx.font = `12px ui-monospace, Menlo, monospace`; ctx.textBaseline = 'bottom';
   ctx.textAlign = 'left';  ctx.fillText('kick onset (blue) vs threshold (red) · white = kick · gold = clock beat', gx, gy - 12);
-  ctx.textAlign = 'right'; ctx.fillText(`low-end ${BEAT.eDb.toFixed(0)} dB${BEAT.eDb < BEAT.GATE_DB ? ' (too quiet)' : ''}`, gx + gw, gy - 12);
+  ctx.textAlign = 'right'; ctx.fillText(`kick body ${BEAT.eDb.toFixed(0)} dB${BEAT.eDb < BEATP.gateDb ? ' (too quiet)' : ''}`, gx + gw, gy - 12);
   ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
 
   // ---- your control-board bands: live level of each band (cutoffs, gain, floor, curve all applied) ----
